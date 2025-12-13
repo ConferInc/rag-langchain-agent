@@ -2,8 +2,10 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
 from qdrant_client import QdrantClient
-from langchain.chains.retrieval_qa.base import RetrievalQA
 from dotenv import load_dotenv
 import os
 
@@ -29,8 +31,10 @@ vector_store = QdrantVectorStore(
     client=qdrant_client,
     collection_name="moxi_anywhere",
     embedding=embeddings,
-    validate_collection_config=False
+    validate_collection_config=False,
 )
+
+retriever = vector_store.as_retriever(search_kwargs={"k": 3})
 
 llm = ChatOpenAI(
     model="gpt-4.1-nano",
@@ -38,25 +42,44 @@ llm = ChatOpenAI(
     openai_api_base="https://litellm.confer.today"
 )
 
-qa_chain = RetrievalQA.from_chain_type(
-    llm=llm,
-    chain_type="stuff",
-    retriever=vector_store.as_retriever(search_kwargs={"k": 3})
+prompt = ChatPromptTemplate.from_template(
+    """Answer the question based only on the following context:
+{context}
+
+Question: {question}
+
+Answer:"""
+)
+
+
+def format_docs(docs):
+    return "\n\n".join(doc.page_content for doc in docs)
+
+
+rag_chain = (
+    {"context": retriever | format_docs, "question": RunnablePassthrough()}
+    | prompt
+    | llm
+    | StrOutputParser()
 )
 
 app = FastAPI()
+
 
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
 
+
 class QueryRequest(BaseModel):
     query: str
 
+
 @app.post("/query")
 def query_rag(request: QueryRequest):
-    result = qa_chain.invoke({"query": request.query})
-    return {"answer": result["result"]}
+    result = rag_chain.invoke(request.query)
+    return {"answer": result}
+
 
 if __name__ == "__main__":
     import uvicorn
